@@ -1,5 +1,7 @@
 package com.ddz.server;
 
+import com.ddz.server.db.DatabaseManager;
+
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -11,6 +13,14 @@ public class GameServer {
     private static final int MAX_THREADS = 10;
 
     public void start() {
+        DatabaseManager.getInstance();
+        System.out.println("[GameServer] 数据库连接池初始化完成");
+
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            System.out.println("[GameServer] 服务器正在关闭，释放资源...");
+            DatabaseManager.getInstance().shutdown();
+        }));
+
         ExecutorService threadPool = Executors.newFixedThreadPool(MAX_THREADS);
         GameRoom gameRoom = new GameRoom();
 
@@ -27,6 +37,7 @@ public class GameServer {
             e.printStackTrace();
         } finally {
             threadPool.shutdown();
+            DatabaseManager.getInstance().shutdown();
         }
     }
 }

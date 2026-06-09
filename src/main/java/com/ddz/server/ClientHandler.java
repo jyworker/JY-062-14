@@ -1,13 +1,19 @@
 package com.ddz.server;
 
 import com.alibaba.fastjson.JSON;
+import com.alibaba.fastjson.JSONObject;
 import com.ddz.common.*;
+import com.ddz.server.db.LeaderboardService;
+import com.ddz.server.db.MatchHistoryRepository;
+import com.ddz.server.db.PlayerRepository;
 
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintWriter;
 import java.net.Socket;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -18,8 +24,11 @@ public class ClientHandler implements Runnable {
     private PrintWriter out;
     private BufferedReader in;
 
-    // 使用一个Player对象来聚合玩家所有信息
     private final Player player;
+    private long dbPlayerId = -1;
+
+    private static final PlayerRepository playerRepo = new PlayerRepository();
+    private static final LeaderboardService leaderboardService = new LeaderboardService();
 
     public ClientHandler(Socket socket, GameRoom gameRoom) {
         this.socket = socket;
@@ -33,10 +42,8 @@ public class ClientHandler implements Runnable {
             out = new PrintWriter(socket.getOutputStream(), true);
             in = new BufferedReader(new InputStreamReader(socket.getInputStream()));
 
-            // 连接建立后，第一条消息必须是注册消息
             String registrationLine = in.readLine();
             if (registrationLine == null) {
-                // 客户端在发送任何消息前就断开了
                 return;
             }
 
@@ -44,33 +51,28 @@ public class ClientHandler implements Runnable {
             if (regMsg.getType() == MessageType.REGISTER) {
                 String playerName = regMsg.a(String.class);
                 this.player.setName(playerName);
-                // 将此处理器（代表一个玩家）添加到游戏房间
-                // 房间会为其分配ID并通知所有玩家
                 gameRoom.addPlayer(this);
+            } else if (regMsg.getType() == MessageType.LOGIN) {
+                handleLogin(regMsg);
             } else {
-                // 如果第一条消息不是注册，则认为是非法连接，直接关闭
-                System.out.println("收到非法连接（第一条消息不是REGISTER），已关闭。");
+                System.out.println("收到非法连接（第一条消息不是REGISTER或LOGIN），已关闭。");
                 socket.close();
                 return;
             }
 
-            // 注册成功后，开始循环监听客户端的其他消息
             String line;
             while ((line = in.readLine()) != null) {
                 Message msg = Message.fromJson(line);
                 handleMessage(msg);
             }
         } catch (IOException e) {
-            // 捕获IO异常，通常意味着客户端断开连接
             String playerName = (player.getName() != null) ? player.getName() : "[未注册]";
             String playerId = (player.getId() != null) ? player.getId() : "[未知ID]";
             System.out.println("玩家 " + playerName + "(" + playerId + ") 连接异常: " + e.getMessage());
         } finally {
-            // 确保玩家被从游戏房间移除
             if (player.getId() != null) {
                 gameRoom.removePlayer(player.getId());
             }
-            // 关闭socket资源
             try {
                 if (socket != null && !socket.isClosed()) {
                     socket.close();
@@ -81,13 +83,33 @@ public class ClientHandler implements Runnable {
         }
     }
 
-    /**
-     * 处理从客户端接收到的各种消息
-     * @param msg 消息对象
-     */
+    private void handleLogin(Message msg) {
+        JSONObject loginData = JSON.parseObject(msg.getContent());
+        String username = loginData.getString("username");
+        String password = loginData.getString("password");
+
+        PlayerRepository.PlayerInfo playerInfo = playerRepo.login(username, password);
+        Map<String, Object> result = new HashMap<>();
+        if (playerInfo != null) {
+            this.dbPlayerId = playerInfo.getId();
+            this.player.setName(playerInfo.getNickname());
+            gameRoom.addPlayer(this);
+            result.put("success", true);
+            result.put("nickname", playerInfo.getNickname());
+            result.put("playerId", this.player.getId());
+            result.put("dbPlayerId", playerInfo.getId());
+        } else {
+            result.put("success", false);
+            result.put("message", "用户名或密码错误");
+        }
+        sendMessage(new Message(MessageType.LOGIN_RESULT, result));
+    }
+
     private void handleMessage(Message msg) {
-        // 如果玩家ID还未被分配（即还未成功加入房间），则不处理任何消息
         if (player.getId() == null) {
+            if (msg.getType() == MessageType.LOGIN) {
+                handleLogin(msg);
+            }
             return;
         }
 
@@ -97,7 +119,6 @@ public class ClientHandler implements Runnable {
                 gameRoom.handleBid(player.getId(), bid);
                 break;
             case PLAY:
-                // 使用 fastjson 将 JSON 字符串反序列化为 Card 列表
                 List<Card> cardsToPlay = JSON.parseArray(msg.getContent(), Card.class);
                 gameRoom.handlePlay(player.getId(), cardsToPlay);
                 break;
@@ -111,30 +132,75 @@ public class ClientHandler implements Runnable {
             case READY:
                 gameRoom.handleReady(player.getId());
                 break;
+            case LEADERBOARD:
+                handleLeaderboardQuery(msg);
+                break;
             default:
-                // 客户端不应该发送其他类型的消息，在此忽略
                 System.out.println("收到来自 " + player.getId() + " 的未知类型消息: " + msg.getType());
                 break;
         }
     }
 
-    /**
-     * 向该处理器对应的客户端发送消息
-     * @param message 要发送的消息对象
-     */
+    private void handleLeaderboardQuery(Message msg) {
+        JSONObject params = JSON.parseObject(msg.getContent());
+        String typeStr = params.getString("type");
+        int page = params.getIntValue("page");
+        int pageSize = params.getIntValue("pageSize");
+
+        if (page <= 0) page = 1;
+        if (pageSize <= 0 || pageSize > 1000) pageSize = 20;
+
+        LeaderboardService.LeaderboardType type;
+        switch (typeStr != null ? typeStr.toUpperCase() : "ALL_TIME") {
+            case "DAILY":
+                type = LeaderboardService.LeaderboardType.DAILY;
+                break;
+            case "WEEKLY":
+                type = LeaderboardService.LeaderboardType.WEEKLY;
+                break;
+            default:
+                type = LeaderboardService.LeaderboardType.ALL_TIME;
+                break;
+        }
+
+        long start = System.currentTimeMillis();
+        List<LeaderboardService.LeaderboardEntry> entries = leaderboardService.getLeaderboard(type, page, pageSize);
+        long elapsed = System.currentTimeMillis() - start;
+
+        System.out.println("[LeaderboardService] 排行榜查询耗时: " + elapsed + "ms (type=" + type + ", page=" + page + ", pageSize=" + pageSize + ")");
+
+        List<Map<String, Object>> entryList = new ArrayList<>();
+        for (LeaderboardService.LeaderboardEntry entry : entries) {
+            Map<String, Object> map = new HashMap<>();
+            map.put("rank", entry.getRank());
+            map.put("nickname", entry.getNickname());
+            map.put("score", entry.getScore());
+            map.put("games", entry.getGames());
+            map.put("wins", entry.getWins());
+            entryList.add(map);
+        }
+
+        Map<String, Object> result = new HashMap<>();
+        result.put("type", typeStr);
+        result.put("page", page);
+        result.put("pageSize", pageSize);
+        result.put("entries", entryList);
+        result.put("queryTimeMs", elapsed);
+
+        if (dbPlayerId > 0) {
+            int myRank = leaderboardService.getPlayerRank(type, dbPlayerId);
+            result.put("myRank", myRank);
+        }
+
+        sendMessage(new Message(MessageType.LEADERBOARD_RESULT, result));
+    }
+
     public void sendMessage(Message message) {
-        // 确保输出流存在且socket未关闭
         if (out != null && !socket.isClosed()) {
             out.println(message.toString());
         }
     }
 
-    // --- Getters and Setters ---
-
-    /**
-     * 获取与此处理器关联的Player对象
-     * @return Player对象
-     */
     public Player getPlayer() {
         return player;
     }
@@ -153,5 +219,13 @@ public class ClientHandler implements Runnable {
 
     public Socket getSocket() {
         return this.socket;
+    }
+
+    public long getDbPlayerId() {
+        return dbPlayerId;
+    }
+
+    public static LeaderboardService getLeaderboardService() {
+        return leaderboardService;
     }
 }

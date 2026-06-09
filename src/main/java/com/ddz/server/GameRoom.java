@@ -5,10 +5,13 @@ import com.ddz.common.Card;
 import com.ddz.common.Message;
 import com.ddz.common.MessageType;
 import com.ddz.common.Player;
+import com.ddz.server.db.MatchHistoryRepository;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -16,6 +19,13 @@ public class GameRoom {
     private static final int NUM_PLAYERS = 3;
     private final Map<String, ClientHandler> players = new ConcurrentHashMap<>();
     private final List<String> playerIds = new ArrayList<>();
+
+    private final MatchHistoryRepository matchHistoryRepo = new MatchHistoryRepository();
+    private final ExecutorService dbWriteExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "DBWriteThread");
+        t.setDaemon(true);
+        return t;
+    });
 
     private GameState gameState = GameState.WAITING;
     private final Set<String> readyPlayers = new CopyOnWriteArraySet<>();
@@ -315,15 +325,39 @@ public class GameRoom {
         }
 
         int finalScore = baseBid * scoreMultiplier;
+        String matchId = IdUtil.simpleUUID();
+        final boolean finalIsSpring = isSpring;
+        final int finalBaseBid = baseBid;
+        final int finalMultiplier = scoreMultiplier;
 
+        Map<String, Integer> scoreChanges = new HashMap<>();
         for (String pid : playerIds) {
             Player p = players.get(pid).getPlayer();
+            int change;
             if (p.isLandlord()) {
-                p.addScore(isLandlordWinner ? finalScore * 2 : -finalScore * 2);
+                change = isLandlordWinner ? finalScore * 2 : -finalScore * 2;
             } else {
-                p.addScore(isLandlordWinner ? -finalScore : finalScore);
+                change = isLandlordWinner ? -finalScore : finalScore;
             }
+            p.addScore(change);
+            scoreChanges.put(pid, change);
         }
+
+        dbWriteExecutor.execute(() -> {
+            for (String pid : playerIds) {
+                ClientHandler handler = players.get(pid);
+                long dbPlayerId = handler.getDbPlayerId();
+                if (dbPlayerId > 0) {
+                    Player p = handler.getPlayer();
+                    boolean isWinner = pid.equals(winnerId);
+                    matchHistoryRepo.saveMatchResult(
+                            matchId, dbPlayerId, p.isLandlord(), isWinner,
+                            scoreChanges.get(pid), finalBaseBid, finalMultiplier, finalIsSpring
+                    );
+                }
+            }
+            ClientHandler.getLeaderboardService().invalidateCache();
+        });
 
         Map<String, Object> payload = new HashMap<>();
         payload.put("winnerId", winnerId);
